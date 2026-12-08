@@ -1,0 +1,766 @@
+=== build.gradle ===
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.2.2'
+        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.22'
+    }
+}
+
+repositories {
+    google()
+    mavenCentral()
+}
+
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.android'
+
+android {
+    namespace 'com.widget.pulse'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.widget.pulse'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+}
+=== src/main/AndroidManifest.xml ===
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+
+    <application
+        android:allowBackup="true"
+        android:icon="@android:drawable/ic_media_play"
+        android:label="Pulse"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <receiver
+            android:name=".PulseWidget"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info" />
+        </receiver>
+
+        <service
+            android:name=".NotifService"
+            android:exported="true"
+            android:label="Pulse"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+    </application>
+</manifest>
+=== src/main/java/com/widget/pulse/Pulse.kt ===
+package com.widget.pulse
+
+import android.Manifest
+import android.app.Activity
+import android.app.AppOpsManager
+import android.app.PendingIntent
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
+import android.provider.Settings
+import android.service.notification.NotificationListenerService
+import android.view.KeyEvent
+import android.view.View
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.RemoteViews
+import android.widget.ScrollView
+import android.widget.TextView
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+// ---------------------------------------------------------------- Экран настройки
+
+class MainActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.setPadding(48, 96, 48, 48)
+
+        val info = TextView(this)
+        info.text = "Pulse: выдай 3 разрешения ниже, потом добавь виджет Pulse на рабочий стол " +
+            "(долгий тап по экрану, Виджеты)."
+        info.textSize = 16f
+        col.addView(info)
+
+        fun add(title: String, action: () -> Unit) {
+            val b = Button(this)
+            b.text = title
+            b.setOnClickListener { action() }
+            col.addView(b)
+        }
+
+        add("1. Доступ к уведомлениям (трек и кнопки)") {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }
+        add("2. Статистика использования (время экрана)") {
+            startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+        }
+        add("3. Bluetooth (заряд наушников)") {
+            requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 1)
+        }
+        add("Если пункт 1 серый: настройки приложения") {
+            startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(android.net.Uri.parse("package:$packageName"))
+            )
+        }
+        add("Обновить виджет") { PulseWidget.refresh(this) }
+
+        val sv = ScrollView(this)
+        sv.addView(col)
+        setContentView(sv)
+    }
+}
+
+// ---------------------------------------------------------------- Виджет
+
+class PulseWidget : AppWidgetProvider() {
+
+    override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
+        refresh(ctx)
+    }
+
+    override fun onReceive(ctx: Context, intent: Intent) {
+        super.onReceive(ctx, intent)
+        val a = intent.action ?: return
+        if (!a.startsWith("pulse.")) return
+        val c = Media.current(ctx)
+        when (a) {
+            "pulse.PLAY" -> {
+                if (c != null) {
+                    if (c.playbackState?.state == PlaybackState.STATE_PLAYING) {
+                        c.transportControls.pause()
+                    } else {
+                        c.transportControls.play()
+                    }
+                } else Media.key(ctx, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+            }
+            "pulse.NEXT" -> if (c != null) c.transportControls.skipToNext()
+                else Media.key(ctx, KeyEvent.KEYCODE_MEDIA_NEXT)
+            "pulse.PREV" -> if (c != null) c.transportControls.skipToPrevious()
+                else Media.key(ctx, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+        }
+        Handler(Looper.getMainLooper()).postDelayed({ refresh(ctx) }, 400)
+    }
+
+    companion object {
+        private fun btn(ctx: Context, action: String, code: Int): PendingIntent =
+            PendingIntent.getBroadcast(
+                ctx, code,
+                Intent(ctx, PulseWidget::class.java).setAction(action),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+
+        private fun fmt(ms: Long): String {
+            val h = ms / 3600000
+            val m = (ms / 60000) % 60
+            return if (h > 0) "${h}ч ${m}м" else "${m}м"
+        }
+
+        fun refresh(ctx: Context) {
+            val mgr = AppWidgetManager.getInstance(ctx)
+            val ids = mgr.getAppWidgetIds(ComponentName(ctx, PulseWidget::class.java))
+            if (ids.isEmpty()) return
+
+            val v = RemoteViews(ctx.packageName, R.layout.widget)
+            val c = Media.current(ctx)
+            val md = c?.metadata
+            val title = md?.getString(MediaMetadata.METADATA_KEY_TITLE)
+            val artist = md?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                ?: md?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+            val playing = c?.playbackState?.state == PlaybackState.STATE_PLAYING
+
+            v.setTextViewText(
+                R.id.track,
+                title ?: if (Media.hasAccess(ctx)) "Ничего не играет" else "Дай доступ к уведомлениям"
+            )
+            v.setTextViewText(R.id.artist, artist ?: "")
+            v.setImageViewBitmap(R.id.play, Icons.play(ctx, playing))
+            v.setImageViewBitmap(R.id.prev, Icons.prev(ctx))
+            v.setImageViewBitmap(R.id.next, Icons.next(ctx))
+            v.setImageViewBitmap(R.id.ic_phone, Icons.battery(ctx))
+            v.setImageViewBitmap(R.id.ic_bt, Icons.headset(ctx))
+            v.setImageViewBitmap(R.id.ic_screen, Icons.screen(ctx))
+            v.setImageViewBitmap(R.id.ic_music, Icons.music(ctx))
+            v.setOnClickPendingIntent(R.id.prev, btn(ctx, "pulse.PREV", 1))
+            v.setOnClickPendingIntent(R.id.play, btn(ctx, "pulse.PLAY", 2))
+            v.setOnClickPendingIntent(R.id.next, btn(ctx, "pulse.NEXT", 3))
+            v.setOnClickPendingIntent(
+                R.id.root,
+                PendingIntent.getActivity(
+                    ctx, 4, Intent(ctx, MainActivity::class.java),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+            )
+
+            v.setTextViewText(R.id.t_phone, "Телефон ${Stats.phoneBattery(ctx)}%")
+            val bt = Stats.bluetooth(ctx)
+            v.setViewVisibility(R.id.row_bt, if (bt.isEmpty()) View.GONE else View.VISIBLE)
+            v.setTextViewText(R.id.t_bt, bt.joinToString(", "))
+            v.setTextViewText(
+                R.id.t_screen,
+                "Экран " + if (Stats.hasUsageAccess(ctx)) fmt(Stats.screenMs(ctx)) else "нужен доступ"
+            )
+            v.setTextViewText(R.id.t_music, "Музыка " + fmt(Stats.musicMs(ctx)))
+
+            mgr.updateAppWidget(ids, v)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Слушатель уведомлений (держит виджет живым)
+
+class NotifService : NotificationListenerService() {
+    private val h = Handler(Looper.getMainLooper())
+    private var controllers: List<MediaController> = emptyList()
+    private var receiverOn = false
+
+    private val cb = object : MediaController.Callback() {
+        override fun onPlaybackStateChanged(state: PlaybackState?) {
+            tick()
+        }
+
+        override fun onMetadataChanged(metadata: MediaMetadata?) {
+            tick()
+        }
+    }
+
+    private val sessions =
+        MediaSessionManager.OnActiveSessionsChangedListener { list -> attach(list ?: emptyList()) }
+
+    private val rcv = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            tick()
+        }
+    }
+
+    private val loop = object : Runnable {
+        override fun run() {
+            PulseWidget.refresh(this@NotifService)
+            h.postDelayed(this, 60000)
+        }
+    }
+
+    override fun onListenerConnected() {
+        try {
+            val msm = getSystemService(MediaSessionManager::class.java)
+            val cn = ComponentName(this, NotifService::class.java)
+            msm.addOnActiveSessionsChangedListener(sessions, cn)
+            attach(msm.getActiveSessions(cn))
+        } catch (e: Exception) {
+        }
+        if (!receiverOn) {
+            val f = IntentFilter()
+            f.addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            f.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            f.addAction(Intent.ACTION_SCREEN_ON)
+            f.addAction(Intent.ACTION_SCREEN_OFF)
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(rcv, f, Context.RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(rcv, f)
+            }
+            receiverOn = true
+        }
+        h.removeCallbacks(loop)
+        h.post(loop)
+    }
+
+    override fun onListenerDisconnected() {
+        h.removeCallbacks(loop)
+        try {
+            getSystemService(MediaSessionManager::class.java)
+                .removeOnActiveSessionsChangedListener(sessions)
+        } catch (e: Exception) {
+        }
+        if (receiverOn) {
+            try {
+                unregisterReceiver(rcv)
+            } catch (e: Exception) {
+            }
+            receiverOn = false
+        }
+        controllers.forEach { it.unregisterCallback(cb) }
+        controllers = emptyList()
+    }
+
+    private fun attach(list: List<MediaController>) {
+        controllers.forEach { it.unregisterCallback(cb) }
+        controllers = list
+        list.forEach { it.registerCallback(cb) }
+        tick()
+    }
+
+    private fun tick() {
+        Stats.trackMusic(this)
+        PulseWidget.refresh(this)
+    }
+}
+
+// ---------------------------------------------------------------- Плеер
+
+object Media {
+    fun hasAccess(ctx: Context): Boolean {
+        val s = Settings.Secure.getString(ctx.contentResolver, "enabled_notification_listeners")
+        return s != null && s.contains(ctx.packageName)
+    }
+
+    fun controllers(ctx: Context): List<MediaController> = try {
+        ctx.getSystemService(MediaSessionManager::class.java)
+            .getActiveSessions(ComponentName(ctx, NotifService::class.java))
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    fun current(ctx: Context): MediaController? {
+        val l = controllers(ctx)
+        return l.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+            ?: l.firstOrNull()
+    }
+
+    // запасной вариант: медиа-клавиша, работает почти с любым плеером даже без сессии
+    fun key(ctx: Context, code: Int) {
+        val am = ctx.getSystemService(AudioManager::class.java)
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+    }
+}
+
+// ---------------------------------------------------------------- Статистика
+
+object Stats {
+    private fun sp(ctx: Context) = ctx.getSharedPreferences("pulse", Context.MODE_PRIVATE)
+    private fun today() = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+
+    fun phoneBattery(ctx: Context): Int {
+        val i = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = i?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = i?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        return if (level < 0) 0 else level * 100 / scale
+    }
+
+    fun bluetooth(ctx: Context): List<String> {
+        if (Build.VERSION.SDK_INT >= 31 &&
+            ctx.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+        ) return emptyList()
+        return try {
+            val ad = ctx.getSystemService(BluetoothManager::class.java)?.adapter
+                ?: return emptyList()
+            ad.bondedDevices.mapNotNull { d ->
+                val connected = try {
+                    BluetoothDevice::class.java.getMethod("isConnected").invoke(d) as Boolean
+                } catch (e: Throwable) {
+                    false
+                }
+                if (!connected) null else {
+                    val lvl = try {
+                        BluetoothDevice::class.java.getMethod("getBatteryLevel").invoke(d) as Int
+                    } catch (e: Throwable) {
+                        -1
+                    }
+                    (d.name ?: "Bluetooth") + if (lvl in 0..100) " $lvl%" else ""
+                }
+            }
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    fun hasUsageAccess(ctx: Context): Boolean {
+        val ops = ctx.getSystemService(AppOpsManager::class.java)
+        @Suppress("DEPRECATION")
+        val mode = ops.checkOpNoThrow(
+            AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), ctx.packageName
+        )
+        return mode == AppOpsManager.MODE_ALLOWED
+    }
+
+    // время, пока экран был включён сегодня
+    fun screenMs(ctx: Context): Long {
+        return try {
+            val um = ctx.getSystemService(UsageStatsManager::class.java)
+            val cal = Calendar.getInstance()
+            cal.set(Calendar.HOUR_OF_DAY, 0)
+            cal.set(Calendar.MINUTE, 0)
+            cal.set(Calendar.SECOND, 0)
+            cal.set(Calendar.MILLISECOND, 0)
+            val now = System.currentTimeMillis()
+            val ev = um.queryEvents(cal.timeInMillis, now)
+            val e = UsageEvents.Event()
+            var on = -1L
+            var total = 0L
+            while (ev.hasNextEvent()) {
+                ev.getNextEvent(e)
+                if (e.eventType == UsageEvents.Event.SCREEN_INTERACTIVE) {
+                    if (on < 0) on = e.timeStamp
+                } else if (e.eventType == UsageEvents.Event.SCREEN_NON_INTERACTIVE) {
+                    if (on >= 0) {
+                        total += e.timeStamp - on
+                        on = -1
+                    }
+                }
+            }
+            if (on >= 0) total += now - on
+            total
+        } catch (e: Exception) {
+            0L
+        }
+    }
+
+    // время прослушивания считаем сами: пока любой плеер в состоянии PLAYING
+    fun trackMusic(ctx: Context) {
+        val s = sp(ctx)
+        val now = System.currentTimeMillis()
+        val day = today()
+        var ms = s.getLong("ms", 0)
+        var since = s.getLong("since", 0)
+        if (s.getString("day", "") != day) {
+            ms = 0
+            if (since > 0) since = now
+        }
+        if (since > 0) {
+            ms += now - since
+            since = 0
+        }
+        val playing = Media.controllers(ctx).any {
+            it.playbackState?.state == PlaybackState.STATE_PLAYING
+        }
+        if (playing) since = now
+        s.edit().putString("day", day).putLong("ms", ms).putLong("since", since).apply()
+    }
+
+    fun musicMs(ctx: Context): Long {
+        val s = sp(ctx)
+        if (s.getString("day", "") != today()) return 0
+        val since = s.getLong("since", 0)
+        val extra = if (since > 0) System.currentTimeMillis() - since else 0
+        return s.getLong("ms", 0) + extra
+    }
+}
+
+// ---------------------------------------------------------------- Иконки (рисуются кодом, сетка 24x24)
+
+object Icons {
+    private val ACCENT = Color.parseColor("#A9C5A8")
+    private val TEXT = Color.parseColor("#EDEAE4")
+    private val DARK = Color.parseColor("#1F2326")
+
+    private fun make(ctx: Context, dp: Int, color: Int, draw: (Canvas, Paint) -> Unit): Bitmap {
+        val px = (dp * ctx.resources.displayMetrics.density).toInt().coerceAtLeast(1)
+        val b = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+        val c = Canvas(b)
+        c.scale(px / 24f, px / 24f)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        p.color = color
+        draw(c, p)
+        return b
+    }
+
+    private fun tri(c: Canvas, p: Paint, x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float) {
+        val path = Path()
+        path.moveTo(x1, y1)
+        path.lineTo(x2, y2)
+        path.lineTo(x3, y3)
+        path.close()
+        c.drawPath(path, p)
+    }
+
+    fun play(ctx: Context, playing: Boolean) = make(ctx, 56, ACCENT) { c, p ->
+        c.drawCircle(12f, 12f, 12f, p)
+        p.color = DARK
+        c.save()
+        c.translate(12f, 12f)
+        c.scale(0.6f, 0.6f)
+        c.translate(-12f, -12f)
+        if (playing) {
+            c.drawRect(6f, 5f, 10f, 19f, p)
+            c.drawRect(14f, 5f, 18f, 19f, p)
+        } else {
+            tri(c, p, 8f, 5f, 8f, 19f, 19f, 12f)
+        }
+        c.restore()
+    }
+
+    fun prev(ctx: Context) = make(ctx, 24, TEXT) { c, p ->
+        c.drawRect(6f, 6f, 8f, 18f, p)
+        tri(c, p, 18f, 6f, 18f, 18f, 9.5f, 12f)
+    }
+
+    fun next(ctx: Context) = make(ctx, 24, TEXT) { c, p ->
+        tri(c, p, 6f, 6f, 6f, 18f, 14.5f, 12f)
+        c.drawRect(16f, 6f, 18f, 18f, p)
+    }
+
+    fun battery(ctx: Context) = make(ctx, 16, ACCENT) { c, p ->
+        c.drawRect(10f, 2f, 14f, 4f, p)
+        c.drawRoundRect(7f, 4f, 17f, 22f, 1.5f, 1.5f, p)
+    }
+
+    fun headset(ctx: Context) = make(ctx, 16, ACCENT) { c, p ->
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 2f
+        c.drawArc(4f, 3f, 20f, 19f, 180f, 180f, false, p)
+        p.style = Paint.Style.FILL
+        c.drawRoundRect(3f, 11f, 7f, 20f, 1.5f, 1.5f, p)
+        c.drawRoundRect(17f, 11f, 21f, 20f, 1.5f, 1.5f, p)
+    }
+
+    fun screen(ctx: Context) = make(ctx, 16, ACCENT) { c, p ->
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 2f
+        c.drawRoundRect(6f, 2f, 18f, 22f, 2.5f, 2.5f, p)
+        p.style = Paint.Style.FILL
+        c.drawCircle(12f, 19f, 1f, p)
+    }
+
+    fun music(ctx: Context) = make(ctx, 16, ACCENT) { c, p ->
+        c.drawCircle(8.5f, 17.5f, 3.5f, p)
+        c.drawRect(11f, 4f, 13f, 17.5f, p)
+        tri(c, p, 13f, 4f, 19f, 6.5f, 13f, 7.5f)
+        tri(c, p, 19f, 6.5f, 19f, 10f, 13f, 7.5f)
+    }
+}
+=== src/main/res/layout/widget.xml ===
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/bg"
+    android:orientation="vertical"
+    android:padding="14dp">
+
+    <TextView
+        android:id="@+id/track"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:text="Pulse"
+        android:textColor="#EDEAE4"
+        android:textSize="16sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/artist"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:textColor="#B8BDB5"
+        android:textSize="13sp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="56dp"
+        android:layout_marginTop="6dp"
+        android:layout_marginBottom="8dp"
+        android:gravity="center"
+        android:orientation="horizontal">
+
+        <ImageButton
+            android:id="@+id/prev"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="#00000000" />
+
+        <ImageButton
+            android:id="@+id/play"
+            android:layout_width="56dp"
+            android:layout_height="56dp"
+            android:background="#00000000"
+            android:scaleType="fitCenter" />
+
+        <ImageButton
+            android:id="@+id/next"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="#00000000" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="#26FFFFFF"
+        android:orientation="horizontal" />
+
+    <LinearLayout
+        android:id="@+id/row_phone"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="5dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <ImageView
+            android:id="@+id/ic_phone"
+            android:layout_width="16dp"
+            android:layout_height="16dp" />
+
+        <TextView
+            android:id="@+id/t_phone"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:textColor="#EDEAE4"
+            android:textSize="13sp" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/row_bt"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="5dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <ImageView
+            android:id="@+id/ic_bt"
+            android:layout_width="16dp"
+            android:layout_height="16dp" />
+
+        <TextView
+            android:id="@+id/t_bt"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:textColor="#EDEAE4"
+            android:textSize="13sp" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/row_screen"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="5dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <ImageView
+            android:id="@+id/ic_screen"
+            android:layout_width="16dp"
+            android:layout_height="16dp" />
+
+        <TextView
+            android:id="@+id/t_screen"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:textColor="#EDEAE4"
+            android:textSize="13sp" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/row_music"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="5dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <ImageView
+            android:id="@+id/ic_music"
+            android:layout_width="16dp"
+            android:layout_height="16dp" />
+
+        <TextView
+            android:id="@+id/t_music"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:textColor="#EDEAE4"
+            android:textSize="13sp" />
+    </LinearLayout>
+
+</LinearLayout>
+=== src/main/res/xml/widget_info.xml ===
+<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:initialLayout="@layout/widget"
+    android:minWidth="250dp"
+    android:minHeight="220dp"
+    android:resizeMode="horizontal|vertical"
+    android:updatePeriodMillis="1800000"
+    android:widgetCategory="home_screen" />
+=== src/main/res/drawable/bg.xml ===
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="#E61F2326" />
+    <corners android:radius="22dp" />
+</shape>

@@ -1,0 +1,45 @@
+name: Build APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack pack.txt
+        run: |
+          python3 - <<'PY'
+          import os, re
+          cur = None
+          buf = []
+          def flush():
+              if cur:
+                  os.makedirs(os.path.dirname(cur) or '.', exist_ok=True)
+                  open(cur, 'w', encoding='utf-8').write(''.join(buf))
+          for line in open('pack.txt', encoding='utf-8'):
+              m = re.match(r'^=== (.+) ===\s*$', line)
+              if m:
+                  flush()
+                  cur = m.group(1)
+                  buf = []
+              else:
+                  buf.append(line)
+          flush()
+          PY
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.5
+      - run: gradle assembleDebug --no-daemon -Dorg.gradle.jvmargs=-Xmx2g
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pulse-${{ github.run_number }}
+          name: Pulse ${{ github.run_number }}
+          files: build/outputs/apk/debug/*.apk
