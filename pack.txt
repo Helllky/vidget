@@ -44,6 +44,7 @@ android {
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:allowBackup="true"
@@ -88,6 +89,7 @@ package com.widget.pulse
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.AppOpsManager
 import android.app.PendingIntent
 import android.app.usage.UsageEvents
@@ -102,86 +104,247 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BlurMaskFilter
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Path
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.StatFs
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.view.KeyEvent
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.RemoteViews
 import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
-// ---------------------------------------------------------------- Экран настройки
+// ================================================================ Настройки и тема
+
+object Cfg {
+    val ACCENTS = intArrayOf(
+        Color.parseColor("#A9C5A8"),
+        Color.parseColor("#D9AFB8"),
+        Color.parseColor("#D8C39A"),
+        Color.parseColor("#B9AEDB"),
+        Color.parseColor("#E8B79A")
+    )
+
+    fun sp(ctx: Context) = ctx.getSharedPreferences("pulse_cfg", Context.MODE_PRIVATE)
+    fun frost(ctx: Context) = sp(ctx).getInt("frost", 55)
+    fun light(ctx: Context) = sp(ctx).getBoolean("light", false)
+    fun accentIndex(ctx: Context) = sp(ctx).getInt("accent", 0).coerceIn(0, ACCENTS.size - 1)
+    fun on(ctx: Context, key: String, def: Boolean) = sp(ctx).getBoolean(key, def)
+}
+
+object Theme {
+    fun text(ctx: Context): Int =
+        Color.parseColor(if (Cfg.light(ctx)) "#2B2F31" else "#EDEAE4")
+
+    fun sub(ctx: Context): Int =
+        Color.parseColor(if (Cfg.light(ctx)) "#5E6468" else "#B8BDB5")
+
+    fun accent(ctx: Context): Int = Cfg.ACCENTS[Cfg.accentIndex(ctx)]
+
+    fun accentIcon(ctx: Context): Int {
+        val a = accent(ctx)
+        if (!Cfg.light(ctx)) return a
+        return Color.rgb(
+            (Color.red(a) * 0.6f).toInt(),
+            (Color.green(a) * 0.6f).toInt(),
+            (Color.blue(a) * 0.6f).toInt()
+        )
+    }
+}
+
+// ================================================================ Экран настроек
 
 class MainActivity : Activity() {
+    private lateinit var col: LinearLayout
+    private lateinit var accentRow: LinearLayout
+
+    private fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val col = LinearLayout(this)
+        col = LinearLayout(this)
         col.orientation = LinearLayout.VERTICAL
-        col.setPadding(48, 96, 48, 48)
+        col.setPadding(dp(18), dp(40), dp(18), dp(32))
+        val sv = ScrollView(this)
+        sv.addView(col)
+        setContentView(sv)
 
-        val info = TextView(this)
-        info.text = "Pulse: выдай 3 разрешения ниже, потом добавь виджет Pulse на рабочий стол " +
-            "(долгий тап по экрану, Виджеты)."
-        info.textSize = 16f
-        col.addView(info)
-
-        fun add(title: String, action: () -> Unit) {
-            val b = Button(this)
-            b.text = title
-            b.setOnClickListener { action() }
-            col.addView(b)
-        }
-
-        add("1. Доступ к уведомлениям (трек и кнопки)") {
+        head("Разрешения")
+        btn("1. Доступ к уведомлениям (трек и кнопки)") {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         }
-        add("2. Статистика использования (время экрана)") {
+        btn("2. Статистика использования (время экрана)") {
             startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
         }
-        add("3. Bluetooth (заряд наушников)") {
+        btn("3. Bluetooth (заряд наушников)") {
             requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 1)
         }
-        add("Если пункт 1 серый: настройки приложения") {
+        btn("Если пункт 1 серый: настройки приложения") {
             startActivity(
                 Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
                     .setData(android.net.Uri.parse("package:$packageName"))
             )
         }
-        add("Обновить виджет") { PulseWidget.refresh(this) }
 
-        val sv = ScrollView(this)
-        sv.addView(col)
-        setContentView(sv)
+        head("Стекло")
+        val label = TextView(this)
+        label.text = "Матовость стекла: ${Cfg.frost(this)}%"
+        col.addView(label)
+        val sb = SeekBar(this)
+        sb.max = 100
+        sb.progress = Cfg.frost(this)
+        sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                label.text = "Матовость стекла: $p%"
+            }
+
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+
+            override fun onStopTrackingTouch(s: SeekBar?) {
+                Cfg.sp(this@MainActivity).edit().putInt("frost", s?.progress ?: 55).apply()
+                PulseWidget.refresh(this@MainActivity)
+            }
+        })
+        col.addView(sb)
+        sw("Светлое стекло", "light", false)
+
+        val ac = TextView(this)
+        ac.text = "Цвет акцента"
+        ac.setPadding(0, dp(12), 0, dp(6))
+        col.addView(ac)
+        accentRow = LinearLayout(this)
+        accentRow.orientation = LinearLayout.HORIZONTAL
+        col.addView(accentRow)
+        drawAccents()
+
+        head("Нижняя строка")
+        sw("Заряд телефона", "s_phone", true)
+        sw("Заряд наушников", "s_bt", true)
+        sw("Время экрана", "s_screen", true)
+        sw("Время музыки", "s_music", true)
+
+        head("Строка состояния")
+        sw("Погода", "s_weather", true)
+        sw("Дата", "s_date", true)
+        sw("Загрузка ОЗУ", "s_ram", false)
+        sw("Свободно на диске", "s_disk", false)
+
+        val et = EditText(this)
+        et.hint = "Город для погоды (например, Москва)"
+        et.setSingleLine()
+        et.setText(Cfg.sp(this).getString("city", ""))
+        col.addView(et)
+        btn("Сохранить город") {
+            val city = et.text.toString().trim()
+            Cfg.sp(this).edit().putString("city", city).putLong("w_time", 0).putLong("w_try", 0).apply()
+            Weather.maybeUpdate(this)
+            Toast.makeText(this, "Погода появится через несколько секунд", Toast.LENGTH_SHORT).show()
+        }
+
+        head("Виджет")
+        btn("Обновить виджет") { PulseWidget.refresh(this) }
+    }
+
+    private fun head(t: String) {
+        val v = TextView(this)
+        v.text = t
+        v.textSize = 18f
+        v.setTypeface(null, Typeface.BOLD)
+        v.setPadding(0, dp(22), 0, dp(6))
+        col.addView(v)
+    }
+
+    private fun btn(title: String, action: () -> Unit) {
+        val b = Button(this)
+        b.text = title
+        b.setOnClickListener { action() }
+        col.addView(b)
+    }
+
+    private fun sw(title: String, key: String, def: Boolean) {
+        val s = Switch(this)
+        s.text = title
+        s.isChecked = Cfg.on(this, key, def)
+        s.setPadding(0, dp(8), 0, dp(8))
+        s.setOnCheckedChangeListener { _, checked ->
+            Cfg.sp(this).edit().putBoolean(key, checked).apply()
+            PulseWidget.refresh(this)
+        }
+        col.addView(s)
+    }
+
+    private fun drawAccents() {
+        accentRow.removeAllViews()
+        val sel = Cfg.accentIndex(this)
+        for (i in Cfg.ACCENTS.indices) {
+            val b = View(this)
+            val g = GradientDrawable()
+            g.shape = GradientDrawable.OVAL
+            g.setColor(Cfg.ACCENTS[i])
+            if (i == sel) g.setStroke(dp(3), Color.parseColor("#33383B"))
+            else g.setStroke(dp(1), Color.parseColor("#33000000"))
+            b.background = g
+            val lp = LinearLayout.LayoutParams(dp(44), dp(44))
+            lp.setMargins(0, 0, dp(12), 0)
+            b.layoutParams = lp
+            b.setOnClickListener {
+                Cfg.sp(this).edit().putInt("accent", i).apply()
+                drawAccents()
+                PulseWidget.refresh(this)
+            }
+            accentRow.addView(b)
+        }
     }
 }
 
-// ---------------------------------------------------------------- Виджет
+// ================================================================ Виджет
 
 class PulseWidget : AppWidgetProvider() {
 
     override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
+        refresh(ctx)
+    }
+
+    override fun onAppWidgetOptionsChanged(
+        ctx: Context, mgr: AppWidgetManager, id: Int, newOptions: Bundle?
+    ) {
         refresh(ctx)
     }
 
@@ -216,37 +379,57 @@ class PulseWidget : AppWidgetProvider() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
 
-        private fun fmt(ms: Long): String {
+        private fun compact(ms: Long): String {
             val h = ms / 3600000
             val m = (ms / 60000) % 60
-            return if (h > 0) "${h}ч ${m}м" else "${m}м"
+            return if (h > 0) "${h}ч${m}м" else "${m}м"
+        }
+
+        private fun vis(v: RemoteViews, id: Int, show: Boolean) {
+            v.setViewVisibility(id, if (show) View.VISIBLE else View.GONE)
         }
 
         fun refresh(ctx: Context) {
             val mgr = AppWidgetManager.getInstance(ctx)
             val ids = mgr.getAppWidgetIds(ComponentName(ctx, PulseWidget::class.java))
             if (ids.isEmpty()) return
+            Weather.maybeUpdate(ctx)
+            for (id in ids) {
+                val o = mgr.getAppWidgetOptions(id)
+                var w = o.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0)
+                var h = o.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0)
+                if (w < 60) w = 250
+                if (h < 60) h = 120
+                mgr.updateAppWidget(id, build(ctx, minOf(w, 600), minOf(h, 600)))
+            }
+        }
 
+        private fun build(ctx: Context, wDp: Int, hDp: Int): RemoteViews {
             val v = RemoteViews(ctx.packageName, R.layout.widget)
+            val tx = Theme.text(ctx)
+            val sub = Theme.sub(ctx)
+            val sp = Cfg.sp(ctx)
+
+            v.setImageViewBitmap(R.id.glass, Glass.bitmap(ctx, wDp, hDp))
+
+            // трек
             val c = Media.current(ctx)
             val md = c?.metadata
             val title = md?.getString(MediaMetadata.METADATA_KEY_TITLE)
             val artist = md?.getString(MediaMetadata.METADATA_KEY_ARTIST)
                 ?: md?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
             val playing = c?.playbackState?.state == PlaybackState.STATE_PLAYING
-
             v.setTextViewText(
                 R.id.track,
                 title ?: if (Media.hasAccess(ctx)) "Ничего не играет" else "Дай доступ к уведомлениям"
             )
+            v.setTextColor(R.id.track, tx)
             v.setTextViewText(R.id.artist, artist ?: "")
+            v.setTextColor(R.id.artist, sub)
+
             v.setImageViewBitmap(R.id.play, Icons.play(ctx, playing))
             v.setImageViewBitmap(R.id.prev, Icons.prev(ctx))
             v.setImageViewBitmap(R.id.next, Icons.next(ctx))
-            v.setImageViewBitmap(R.id.ic_phone, Icons.battery(ctx))
-            v.setImageViewBitmap(R.id.ic_bt, Icons.headset(ctx))
-            v.setImageViewBitmap(R.id.ic_screen, Icons.screen(ctx))
-            v.setImageViewBitmap(R.id.ic_music, Icons.music(ctx))
             v.setOnClickPendingIntent(R.id.prev, btn(ctx, "pulse.PREV", 1))
             v.setOnClickPendingIntent(R.id.play, btn(ctx, "pulse.PLAY", 2))
             v.setOnClickPendingIntent(R.id.next, btn(ctx, "pulse.NEXT", 3))
@@ -258,22 +441,396 @@ class PulseWidget : AppWidgetProvider() {
                 )
             )
 
-            v.setTextViewText(R.id.t_phone, "Телефон ${Stats.phoneBattery(ctx)}%")
-            val bt = Stats.bluetooth(ctx)
-            v.setViewVisibility(R.id.row_bt, if (bt.isEmpty()) View.GONE else View.VISIBLE)
-            v.setTextViewText(R.id.t_bt, bt.joinToString(", "))
-            v.setTextViewText(
-                R.id.t_screen,
-                "Экран " + if (Stats.hasUsageAccess(ctx)) fmt(Stats.screenMs(ctx)) else "нужен доступ"
-            )
-            v.setTextViewText(R.id.t_music, "Музыка " + fmt(Stats.musicMs(ctx)))
+            // строка состояния
+            val showW = Cfg.on(ctx, "s_weather", true) && sp.getLong("w_time", 0) > 0
+            vis(v, R.id.cell_weather, showW)
+            if (showW) {
+                val t = Math.round(sp.getFloat("w_temp", 0f))
+                val hi = Math.round(sp.getFloat("w_hi", 0f))
+                val lo = Math.round(sp.getFloat("w_lo", 0f))
+                v.setImageViewBitmap(R.id.ic_weather, Icons.weather(ctx, sp.getInt("w_code", 0)))
+                v.setTextViewText(R.id.t_weather, "$t° $lo/$hi°")
+                v.setTextColor(R.id.t_weather, tx)
+            }
+            val showD = Cfg.on(ctx, "s_date", true)
+            vis(v, R.id.t_date, showD)
+            if (showD) {
+                v.setTextViewText(
+                    R.id.t_date,
+                    SimpleDateFormat("EEE, d MMM", Locale("ru")).format(Date())
+                )
+                v.setTextColor(R.id.t_date, sub)
+            }
+            val showR = Cfg.on(ctx, "s_ram", false)
+            vis(v, R.id.t_ram, showR)
+            if (showR) {
+                v.setTextViewText(R.id.t_ram, "ОЗУ ${Stats.ramUsedPct(ctx)}%")
+                v.setTextColor(R.id.t_ram, sub)
+            }
+            val showK = Cfg.on(ctx, "s_disk", false)
+            vis(v, R.id.t_disk, showK)
+            if (showK) {
+                v.setTextViewText(R.id.t_disk, "Диск ${Stats.diskFreeGb()} ГБ")
+                v.setTextColor(R.id.t_disk, sub)
+            }
+            vis(v, R.id.row_status, showW || showD || showR || showK)
 
-            mgr.updateAppWidget(ids, v)
+            // нижняя строка
+            val showP = Cfg.on(ctx, "s_phone", true)
+            vis(v, R.id.cell_phone, showP)
+            if (showP) {
+                v.setImageViewBitmap(R.id.ic_phone, Icons.battery(ctx))
+                v.setTextViewText(R.id.t_phone, "${Stats.phoneBattery(ctx)}%")
+                v.setTextColor(R.id.t_phone, tx)
+            }
+            val bt = Stats.bluetooth(ctx)
+            val showB = Cfg.on(ctx, "s_bt", true) && bt.isNotEmpty()
+            vis(v, R.id.cell_bt, showB)
+            if (showB) {
+                v.setImageViewBitmap(R.id.ic_bt, Icons.headset(ctx))
+                v.setTextViewText(
+                    R.id.t_bt,
+                    bt.joinToString(" ") { if (it.second >= 0) "${it.second}%" else "вкл" }
+                )
+                v.setTextColor(R.id.t_bt, tx)
+            }
+            val showS = Cfg.on(ctx, "s_screen", true)
+            vis(v, R.id.cell_screen, showS)
+            if (showS) {
+                v.setImageViewBitmap(R.id.ic_screen, Icons.screen(ctx))
+                v.setTextViewText(
+                    R.id.t_screen,
+                    if (Stats.hasUsageAccess(ctx)) compact(Stats.screenMs(ctx)) else "нет доступа"
+                )
+                v.setTextColor(R.id.t_screen, tx)
+            }
+            val showM = Cfg.on(ctx, "s_music", true)
+            vis(v, R.id.cell_music, showM)
+            if (showM) {
+                v.setImageViewBitmap(R.id.ic_music, Icons.music(ctx))
+                v.setTextViewText(R.id.t_music, compact(Stats.musicMs(ctx)))
+                v.setTextColor(R.id.t_music, tx)
+            }
+            val anyStats = showP || showB || showS || showM
+            vis(v, R.id.row_stats, anyStats)
+            vis(v, R.id.divider, anyStats)
+            v.setInt(
+                R.id.divider, "setBackgroundColor",
+                if (Cfg.light(ctx)) Color.argb(40, 0, 0, 0) else Color.argb(40, 255, 255, 255)
+            )
+            return v
         }
     }
 }
 
-// ---------------------------------------------------------------- Слушатель уведомлений (держит виджет живым)
+// ================================================================ Стекло (фон виджета рисуется кодом)
+
+object Glass {
+    fun bitmap(ctx: Context, wDp: Int, hDp: Int): Bitmap {
+        val d = minOf(ctx.resources.displayMetrics.density, 2.5f)
+        val w = (wDp * d).toInt().coerceAtLeast(8)
+        val h = (hDp * d).toInt().coerceAtLeast(8)
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val light = Cfg.light(ctx)
+        val f = Cfg.frost(ctx) / 100f
+        val r = 24f * d
+        val rect = RectF(0f, 0f, w.toFloat(), h.toFloat())
+        val clip = Path()
+        clip.addRoundRect(rect, r, r, Path.Direction.CW)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        // 1. основа: чем больше матовость, тем плотнее
+        p.color = Color.parseColor(if (light) "#F4F1EC" else "#1F2326")
+        p.alpha = (255 * (0.22f + 0.68f * f)).toInt()
+        c.drawPath(clip, p)
+
+        c.save()
+        c.clipPath(clip)
+
+        // 2. диагональный блик
+        p.reset()
+        p.isAntiAlias = true
+        p.shader = LinearGradient(
+            0f, 0f, w * 0.7f, h.toFloat(),
+            intArrayOf(
+                Color.argb(if (light) 150 else 70, 255, 255, 255),
+                Color.argb(0, 255, 255, 255),
+                Color.argb(if (light) 20 else 40, 0, 0, 0)
+            ),
+            floatArrayOf(0f, 0.55f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        c.drawRect(rect, p)
+
+        // 3. зеркальное пятно в левом верхнем углу
+        p.shader = RadialGradient(
+            w * 0.16f, h * 0.1f, h * 1.0f,
+            intArrayOf(
+                Color.argb(if (light) 110 else 55, 255, 255, 255),
+                Color.argb(0, 255, 255, 255)
+            ),
+            null,
+            Shader.TileMode.CLAMP
+        )
+        c.drawRect(rect, p)
+
+        // 4. мягкое свечение вдоль края
+        p.reset()
+        p.isAntiAlias = true
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 7f * d
+        p.color = Color.argb(if (light) 90 else 38, 255, 255, 255)
+        p.maskFilter = BlurMaskFilter(7f * d, BlurMaskFilter.Blur.NORMAL)
+        c.drawPath(clip, p)
+        c.restore()
+
+        // 5. тонкая рамка: светлая сверху-слева, тёмная снизу-справа
+        p.reset()
+        p.isAntiAlias = true
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 1.4f * d
+        p.shader = LinearGradient(
+            0f, 0f, w.toFloat(), h.toFloat(),
+            Color.argb(if (light) 220 else 150, 255, 255, 255),
+            if (light) Color.argb(40, 0, 0, 0) else Color.argb(25, 255, 255, 255),
+            Shader.TileMode.CLAMP
+        )
+        val inset = 0.7f * d
+        c.drawRoundRect(RectF(inset, inset, w - inset, h - inset), r, r, p)
+        return bmp
+    }
+}
+
+// ================================================================ Иконки (рисуются кодом, сетка 24x24)
+
+object Icons {
+    private val DARK = Color.parseColor("#1F2326")
+
+    private fun make(ctx: Context, dp: Int, color: Int, draw: (Canvas, Paint) -> Unit): Bitmap {
+        val px = (dp * ctx.resources.displayMetrics.density).toInt().coerceAtLeast(1)
+        val b = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+        val c = Canvas(b)
+        c.scale(px / 24f, px / 24f)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        p.color = color
+        draw(c, p)
+        return b
+    }
+
+    private fun tri(c: Canvas, p: Paint, x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float) {
+        val path = Path()
+        path.moveTo(x1, y1)
+        path.lineTo(x2, y2)
+        path.lineTo(x3, y3)
+        path.close()
+        c.drawPath(path, p)
+    }
+
+    private fun cloud(c: Canvas, p: Paint) {
+        c.drawCircle(8f, 15f, 4f, p)
+        c.drawCircle(13f, 12f, 5f, p)
+        c.drawCircle(18f, 15f, 3.5f, p)
+        c.drawRect(8f, 15f, 18f, 19f, p)
+    }
+
+    private fun sun(c: Canvas, p: Paint, cx: Float, cy: Float, s: Float) {
+        c.drawCircle(cx, cy, 4f * s, p)
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 1.8f
+        p.strokeCap = Paint.Cap.ROUND
+        for (i in 0 until 8) {
+            val a = Math.toRadians(i * 45.0)
+            val cs = Math.cos(a).toFloat()
+            val sn = Math.sin(a).toFloat()
+            c.drawLine(cx + 6.5f * s * cs, cy + 6.5f * s * sn, cx + 8.5f * s * cs, cy + 8.5f * s * sn, p)
+        }
+        p.style = Paint.Style.FILL
+    }
+
+    private fun cloudUp(c: Canvas, p: Paint) {
+        c.save()
+        c.translate(0f, -3f)
+        cloud(c, p)
+        c.restore()
+    }
+
+    fun play(ctx: Context, playing: Boolean) = make(ctx, 44, Theme.accent(ctx)) { c, p ->
+        c.drawCircle(12f, 12f, 12f, p)
+        p.color = DARK
+        c.save()
+        c.translate(12f, 12f)
+        c.scale(0.6f, 0.6f)
+        c.translate(-12f, -12f)
+        if (playing) {
+            c.drawRect(6f, 5f, 10f, 19f, p)
+            c.drawRect(14f, 5f, 18f, 19f, p)
+        } else {
+            tri(c, p, 8f, 5f, 8f, 19f, 19f, 12f)
+        }
+        c.restore()
+    }
+
+    fun prev(ctx: Context) = make(ctx, 24, Theme.text(ctx)) { c, p ->
+        c.drawRect(6f, 6f, 8f, 18f, p)
+        tri(c, p, 18f, 6f, 18f, 18f, 9.5f, 12f)
+    }
+
+    fun next(ctx: Context) = make(ctx, 24, Theme.text(ctx)) { c, p ->
+        tri(c, p, 6f, 6f, 6f, 18f, 14.5f, 12f)
+        c.drawRect(16f, 6f, 18f, 18f, p)
+    }
+
+    fun battery(ctx: Context) = make(ctx, 14, Theme.accentIcon(ctx)) { c, p ->
+        c.drawRect(10f, 2f, 14f, 4f, p)
+        c.drawRoundRect(7f, 4f, 17f, 22f, 1.5f, 1.5f, p)
+    }
+
+    fun headset(ctx: Context) = make(ctx, 14, Theme.accentIcon(ctx)) { c, p ->
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 2f
+        c.drawArc(4f, 3f, 20f, 19f, 180f, 180f, false, p)
+        p.style = Paint.Style.FILL
+        c.drawRoundRect(3f, 11f, 7f, 20f, 1.5f, 1.5f, p)
+        c.drawRoundRect(17f, 11f, 21f, 20f, 1.5f, 1.5f, p)
+    }
+
+    fun screen(ctx: Context) = make(ctx, 14, Theme.accentIcon(ctx)) { c, p ->
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 2f
+        c.drawRoundRect(6f, 2f, 18f, 22f, 2.5f, 2.5f, p)
+        p.style = Paint.Style.FILL
+        c.drawCircle(12f, 19f, 1f, p)
+    }
+
+    fun music(ctx: Context) = make(ctx, 14, Theme.accentIcon(ctx)) { c, p ->
+        c.drawCircle(8.5f, 17.5f, 3.5f, p)
+        c.drawRect(11f, 4f, 13f, 17.5f, p)
+        tri(c, p, 13f, 4f, 19f, 6.5f, 13f, 7.5f)
+        tri(c, p, 19f, 6.5f, 19f, 10f, 13f, 7.5f)
+    }
+
+    fun weather(ctx: Context, code: Int) = make(ctx, 15, Theme.accentIcon(ctx)) { c, p ->
+        when (code) {
+            0 -> sun(c, p, 12f, 12f, 1f)
+            1, 2 -> {
+                sun(c, p, 9f, 9f, 0.7f)
+                c.save()
+                c.translate(2f, 3f)
+                cloud(c, p)
+                c.restore()
+            }
+            3 -> cloud(c, p)
+            45, 48 -> {
+                c.drawRoundRect(4f, 6f, 20f, 8.2f, 1f, 1f, p)
+                c.drawRoundRect(4f, 11f, 20f, 13.2f, 1f, 1f, p)
+                c.drawRoundRect(4f, 16f, 20f, 18.2f, 1f, 1f, p)
+            }
+            in 51..67, in 80..82 -> {
+                cloudUp(c, p)
+                p.style = Paint.Style.STROKE
+                p.strokeWidth = 1.8f
+                p.strokeCap = Paint.Cap.ROUND
+                c.drawLine(9f, 19f, 8f, 22.5f, p)
+                c.drawLine(13f, 19f, 12f, 22.5f, p)
+                c.drawLine(17f, 19f, 16f, 22.5f, p)
+                p.style = Paint.Style.FILL
+            }
+            in 71..77, 85, 86 -> {
+                cloudUp(c, p)
+                c.drawCircle(9f, 20f, 1.3f, p)
+                c.drawCircle(13f, 21.5f, 1.3f, p)
+                c.drawCircle(17f, 20f, 1.3f, p)
+            }
+            else -> {
+                cloudUp(c, p)
+                val b = Path()
+                b.moveTo(13f, 16f)
+                b.lineTo(9.5f, 21f)
+                b.lineTo(12f, 21f)
+                b.lineTo(11f, 24f)
+                b.lineTo(15.5f, 18.5f)
+                b.lineTo(13f, 18.5f)
+                b.close()
+                c.drawPath(b, p)
+            }
+        }
+    }
+}
+
+// ================================================================ Погода (Open-Meteo, без ключа)
+
+object Weather {
+    @Volatile
+    private var busy = false
+
+    private fun http(u: String): String {
+        val c = URL(u).openConnection() as HttpURLConnection
+        c.connectTimeout = 8000
+        c.readTimeout = 8000
+        try {
+            return c.inputStream.bufferedReader().readText()
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    fun maybeUpdate(ctx: Context) {
+        val app = ctx.applicationContext
+        val s = Cfg.sp(app)
+        val city = s.getString("city", "") ?: ""
+        if (city.isBlank() || busy) return
+        val now = System.currentTimeMillis()
+        val fresh = now - s.getLong("w_time", 0) < 30 * 60 * 1000
+        if (fresh && s.getString("w_city", "") == city) return
+        if (now - s.getLong("w_try", 0) < 5 * 60 * 1000) return
+        s.edit().putLong("w_try", now).apply()
+        busy = true
+        Thread {
+            try {
+                var lat = s.getString("w_lat", "") ?: ""
+                var lon = s.getString("w_lon", "") ?: ""
+                if (s.getString("w_city", "") != city || lat.isEmpty()) {
+                    val g = JSONObject(
+                        http(
+                            "https://geocoding-api.open-meteo.com/v1/search?name=" +
+                                URLEncoder.encode(city, "UTF-8") + "&count=1&language=ru&format=json"
+                        )
+                    )
+                    val r = g.getJSONArray("results").getJSONObject(0)
+                    lat = r.getDouble("latitude").toString()
+                    lon = r.getDouble("longitude").toString()
+                }
+                val w = JSONObject(
+                    http(
+                        "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
+                            "&current=temperature_2m,weather_code" +
+                            "&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1"
+                    )
+                )
+                val cur = w.getJSONObject("current")
+                val day = w.getJSONObject("daily")
+                s.edit()
+                    .putString("w_lat", lat)
+                    .putString("w_lon", lon)
+                    .putString("w_city", city)
+                    .putFloat("w_temp", cur.getDouble("temperature_2m").toFloat())
+                    .putInt("w_code", cur.getInt("weather_code"))
+                    .putFloat("w_hi", day.getJSONArray("temperature_2m_max").getDouble(0).toFloat())
+                    .putFloat("w_lo", day.getJSONArray("temperature_2m_min").getDouble(0).toFloat())
+                    .putLong("w_time", System.currentTimeMillis())
+                    .apply()
+                PulseWidget.refresh(app)
+            } catch (e: Exception) {
+                // не вышло: повторим через несколько минут
+            } finally {
+                busy = false
+            }
+        }.start()
+    }
+}
+
+// ================================================================ Слушатель уведомлений (держит виджет живым)
 
 class NotifService : NotificationListenerService() {
     private val h = Handler(Looper.getMainLooper())
@@ -362,7 +919,7 @@ class NotifService : NotificationListenerService() {
     }
 }
 
-// ---------------------------------------------------------------- Плеер
+// ================================================================ Плеер
 
 object Media {
     fun hasAccess(ctx: Context): Boolean {
@@ -391,7 +948,7 @@ object Media {
     }
 }
 
-// ---------------------------------------------------------------- Статистика
+// ================================================================ Статистика
 
 object Stats {
     private fun sp(ctx: Context) = ctx.getSharedPreferences("pulse", Context.MODE_PRIVATE)
@@ -404,7 +961,20 @@ object Stats {
         return if (level < 0) 0 else level * 100 / scale
     }
 
-    fun bluetooth(ctx: Context): List<String> {
+    fun ramUsedPct(ctx: Context): Int {
+        val am = ctx.getSystemService(ActivityManager::class.java)
+        val mi = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(mi)
+        return if (mi.totalMem > 0) (100 - mi.availMem * 100 / mi.totalMem).toInt() else 0
+    }
+
+    fun diskFreeGb(): Long {
+        val s = StatFs(Environment.getDataDirectory().path)
+        return s.availableBytes / 1073741824L
+    }
+
+    // имя устройства и заряд (-1, если устройство заряд не отдаёт)
+    fun bluetooth(ctx: Context): List<Pair<String, Int>> {
         if (Build.VERSION.SDK_INT >= 31 &&
             ctx.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
         ) return emptyList()
@@ -423,7 +993,7 @@ object Stats {
                     } catch (e: Throwable) {
                         -1
                     }
-                    (d.name ?: "Bluetooth") + if (lvl in 0..100) " $lvl%" else ""
+                    Pair(d.name ?: "Bluetooth", if (lvl in 0..100) lvl else -1)
                 }
             }
         } catch (e: Exception) {
@@ -502,265 +1072,245 @@ object Stats {
         return s.getLong("ms", 0) + extra
     }
 }
-
-// ---------------------------------------------------------------- Иконки (рисуются кодом, сетка 24x24)
-
-object Icons {
-    private val ACCENT = Color.parseColor("#A9C5A8")
-    private val TEXT = Color.parseColor("#EDEAE4")
-    private val DARK = Color.parseColor("#1F2326")
-
-    private fun make(ctx: Context, dp: Int, color: Int, draw: (Canvas, Paint) -> Unit): Bitmap {
-        val px = (dp * ctx.resources.displayMetrics.density).toInt().coerceAtLeast(1)
-        val b = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
-        val c = Canvas(b)
-        c.scale(px / 24f, px / 24f)
-        val p = Paint(Paint.ANTI_ALIAS_FLAG)
-        p.color = color
-        draw(c, p)
-        return b
-    }
-
-    private fun tri(c: Canvas, p: Paint, x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float) {
-        val path = Path()
-        path.moveTo(x1, y1)
-        path.lineTo(x2, y2)
-        path.lineTo(x3, y3)
-        path.close()
-        c.drawPath(path, p)
-    }
-
-    fun play(ctx: Context, playing: Boolean) = make(ctx, 56, ACCENT) { c, p ->
-        c.drawCircle(12f, 12f, 12f, p)
-        p.color = DARK
-        c.save()
-        c.translate(12f, 12f)
-        c.scale(0.6f, 0.6f)
-        c.translate(-12f, -12f)
-        if (playing) {
-            c.drawRect(6f, 5f, 10f, 19f, p)
-            c.drawRect(14f, 5f, 18f, 19f, p)
-        } else {
-            tri(c, p, 8f, 5f, 8f, 19f, 19f, 12f)
-        }
-        c.restore()
-    }
-
-    fun prev(ctx: Context) = make(ctx, 24, TEXT) { c, p ->
-        c.drawRect(6f, 6f, 8f, 18f, p)
-        tri(c, p, 18f, 6f, 18f, 18f, 9.5f, 12f)
-    }
-
-    fun next(ctx: Context) = make(ctx, 24, TEXT) { c, p ->
-        tri(c, p, 6f, 6f, 6f, 18f, 14.5f, 12f)
-        c.drawRect(16f, 6f, 18f, 18f, p)
-    }
-
-    fun battery(ctx: Context) = make(ctx, 16, ACCENT) { c, p ->
-        c.drawRect(10f, 2f, 14f, 4f, p)
-        c.drawRoundRect(7f, 4f, 17f, 22f, 1.5f, 1.5f, p)
-    }
-
-    fun headset(ctx: Context) = make(ctx, 16, ACCENT) { c, p ->
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = 2f
-        c.drawArc(4f, 3f, 20f, 19f, 180f, 180f, false, p)
-        p.style = Paint.Style.FILL
-        c.drawRoundRect(3f, 11f, 7f, 20f, 1.5f, 1.5f, p)
-        c.drawRoundRect(17f, 11f, 21f, 20f, 1.5f, 1.5f, p)
-    }
-
-    fun screen(ctx: Context) = make(ctx, 16, ACCENT) { c, p ->
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = 2f
-        c.drawRoundRect(6f, 2f, 18f, 22f, 2.5f, 2.5f, p)
-        p.style = Paint.Style.FILL
-        c.drawCircle(12f, 19f, 1f, p)
-    }
-
-    fun music(ctx: Context) = make(ctx, 16, ACCENT) { c, p ->
-        c.drawCircle(8.5f, 17.5f, 3.5f, p)
-        c.drawRect(11f, 4f, 13f, 17.5f, p)
-        tri(c, p, 13f, 4f, 19f, 6.5f, 13f, 7.5f)
-        tri(c, p, 19f, 6.5f, 19f, 10f, 13f, 7.5f)
-    }
-}
 === src/main/res/layout/widget.xml ===
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/root"
     android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:background="@drawable/bg"
-    android:orientation="vertical"
-    android:padding="14dp">
+    android:layout_height="match_parent">
 
-    <TextView
-        android:id="@+id/track"
+    <ImageView
+        android:id="@+id/glass"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:ellipsize="end"
-        android:maxLines="1"
-        android:text="Pulse"
-        android:textColor="#EDEAE4"
-        android:textSize="16sp"
-        android:textStyle="bold" />
-
-    <TextView
-        android:id="@+id/artist"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:ellipsize="end"
-        android:maxLines="1"
-        android:textColor="#B8BDB5"
-        android:textSize="13sp" />
+        android:layout_height="match_parent"
+        android:scaleType="fitXY" />
 
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="56dp"
-        android:layout_marginTop="6dp"
-        android:layout_marginBottom="8dp"
-        android:gravity="center"
-        android:orientation="horizontal">
+        android:layout_height="match_parent"
+        android:gravity="center_vertical"
+        android:orientation="vertical"
+        android:paddingBottom="10dp"
+        android:paddingLeft="14dp"
+        android:paddingRight="14dp"
+        android:paddingTop="10dp">
 
-        <ImageButton
-            android:id="@+id/prev"
+        <LinearLayout
+            android:id="@+id/row_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="4dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <LinearLayout
+                android:id="@+id/cell_weather"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="10dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <ImageView
+                    android:id="@+id/ic_weather"
+                    android:layout_width="15dp"
+                    android:layout_height="15dp" />
+
+                <TextView
+                    android:id="@+id/t_weather"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="4dp"
+                    android:maxLines="1"
+                    android:textSize="11sp" />
+            </LinearLayout>
+        <TextView
+            android:id="@+id/t_date"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="10dp"
+            android:maxLines="1"
+            android:textSize="11sp" />
+        <TextView
+            android:id="@+id/t_ram"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="10dp"
+            android:maxLines="1"
+            android:textSize="11sp" />
+        <TextView
+            android:id="@+id/t_disk"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="10dp"
+            android:maxLines="1"
+            android:textSize="11sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/track"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:text="Pulse"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/artist"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <ImageButton
+                android:id="@+id/prev"
+                android:layout_width="36dp"
+                android:layout_height="44dp"
+                android:background="#00000000" />
+
+            <ImageButton
+                android:id="@+id/play"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:background="#00000000"
+                android:scaleType="fitCenter" />
+
+            <ImageButton
+                android:id="@+id/next"
+                android:layout_width="36dp"
+                android:layout_height="44dp"
+                android:background="#00000000" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/divider"
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginBottom="6dp"
+            android:layout_marginTop="6dp"
+            android:orientation="horizontal" />
+
+        <LinearLayout
+            android:id="@+id/row_stats"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+        <LinearLayout
+            android:id="@+id/cell_phone"
             android:layout_width="0dp"
-            android:layout_height="match_parent"
+            android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:background="#00000000" />
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-        <ImageButton
-            android:id="@+id/play"
-            android:layout_width="56dp"
-            android:layout_height="56dp"
-            android:background="#00000000"
-            android:scaleType="fitCenter" />
+            <ImageView
+                android:id="@+id/ic_phone"
+                android:layout_width="14dp"
+                android:layout_height="14dp" />
 
-        <ImageButton
-            android:id="@+id/next"
+            <TextView
+                android:id="@+id/t_phone"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="4dp"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:textSize="12sp" />
+        </LinearLayout>
+        <LinearLayout
+            android:id="@+id/cell_bt"
             android:layout_width="0dp"
-            android:layout_height="match_parent"
+            android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:background="#00000000" />
-    </LinearLayout>
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="1dp"
-        android:background="#26FFFFFF"
-        android:orientation="horizontal" />
+            <ImageView
+                android:id="@+id/ic_bt"
+                android:layout_width="14dp"
+                android:layout_height="14dp" />
 
-    <LinearLayout
-        android:id="@+id/row_phone"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="5dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
-
-        <ImageView
-            android:id="@+id/ic_phone"
-            android:layout_width="16dp"
-            android:layout_height="16dp" />
-
-        <TextView
-            android:id="@+id/t_phone"
-            android:layout_width="match_parent"
+            <TextView
+                android:id="@+id/t_bt"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="4dp"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:textSize="12sp" />
+        </LinearLayout>
+        <LinearLayout
+            android:id="@+id/cell_screen"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:textColor="#EDEAE4"
-            android:textSize="13sp" />
-    </LinearLayout>
+            android:layout_weight="1"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-    <LinearLayout
-        android:id="@+id/row_bt"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="5dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
+            <ImageView
+                android:id="@+id/ic_screen"
+                android:layout_width="14dp"
+                android:layout_height="14dp" />
 
-        <ImageView
-            android:id="@+id/ic_bt"
-            android:layout_width="16dp"
-            android:layout_height="16dp" />
-
-        <TextView
-            android:id="@+id/t_bt"
-            android:layout_width="match_parent"
+            <TextView
+                android:id="@+id/t_screen"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="4dp"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:textSize="12sp" />
+        </LinearLayout>
+        <LinearLayout
+            android:id="@+id/cell_music"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:textColor="#EDEAE4"
-            android:textSize="13sp" />
+            android:layout_weight="1"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <ImageView
+                android:id="@+id/ic_music"
+                android:layout_width="14dp"
+                android:layout_height="14dp" />
+
+            <TextView
+                android:id="@+id/t_music"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="4dp"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:textSize="12sp" />
+        </LinearLayout>
+        </LinearLayout>
     </LinearLayout>
-
-    <LinearLayout
-        android:id="@+id/row_screen"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="5dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
-
-        <ImageView
-            android:id="@+id/ic_screen"
-            android:layout_width="16dp"
-            android:layout_height="16dp" />
-
-        <TextView
-            android:id="@+id/t_screen"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:textColor="#EDEAE4"
-            android:textSize="13sp" />
-    </LinearLayout>
-
-    <LinearLayout
-        android:id="@+id/row_music"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="5dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
-
-        <ImageView
-            android:id="@+id/ic_music"
-            android:layout_width="16dp"
-            android:layout_height="16dp" />
-
-        <TextView
-            android:id="@+id/t_music"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:textColor="#EDEAE4"
-            android:textSize="13sp" />
-    </LinearLayout>
-
-</LinearLayout>
+</FrameLayout>
 === src/main/res/xml/widget_info.xml ===
 <?xml version="1.0" encoding="utf-8"?>
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
     android:initialLayout="@layout/widget"
     android:minWidth="250dp"
-    android:minHeight="220dp"
+    android:minHeight="110dp"
+    android:minResizeWidth="180dp"
+    android:minResizeHeight="70dp"
     android:resizeMode="horizontal|vertical"
     android:updatePeriodMillis="1800000"
     android:widgetCategory="home_screen" />
-=== src/main/res/drawable/bg.xml ===
-<?xml version="1.0" encoding="utf-8"?>
-<shape xmlns:android="http://schemas.android.com/apk/res/android"
-    android:shape="rectangle">
-    <solid android:color="#E61F2326" />
-    <corners android:radius="22dp" />
-</shape>
